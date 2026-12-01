@@ -16,6 +16,74 @@ from pathlib import Path
 
 DEFAULT_PORT = 33333
 DEFAULT_BIND = "127.0.0.1"
+MARKDOWN_EXTENSIONS = {".md", ".markdown"}
+PREVIEW_EXTENSIONS = MARKDOWN_EXTENSIONS | {".html", ".htm"}
+
+NAVIGATION_CSS = """
+.preview-shell {
+  display: flex;
+  flex-direction: column;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+}
+.preview-layout { display: flex; flex: 1; min-height: 0; }
+.file-nav {
+  display: flex;
+  flex-direction: column;
+  box-sizing: border-box;
+  width: 240px;
+  flex-shrink: 0;
+  padding: 20px 12px;
+  border-right: 1px solid GrayText;
+}
+.file-nav h2 { font-size: 14px; margin: 0 8px 12px; }
+.file-nav iframe {
+  flex: 1;
+  width: 100%;
+  min-height: 0;
+  border: 0;
+}
+.preview-pane { flex: 1; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+@media (max-width: 600px) {
+  .preview-layout { flex-direction: column; }
+  .file-nav {
+    width: auto;
+    height: min(35vh, 220px);
+    border-right: 0;
+    border-bottom: 1px solid GrayText;
+  }
+}
+"""
+
+DIRECTORY_VIEWER_TEMPLATE = """<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>파일 탐색</title>
+  <style>
+    {navigation_css}
+    body {{ margin: 0; color-scheme: light dark; font-family: system-ui, sans-serif; }}
+    .empty-view {{
+      flex: 1;
+      align-self: stretch;
+      display: grid;
+      place-items: center;
+      padding: 24px;
+      color: GrayText;
+      text-align: center;
+    }}
+  </style>
+</head>
+<body class="preview-shell">
+  <div class="preview-layout">
+    {navigation}
+    <main class="empty-view">파일 목록에서 파일을 선택하세요.</main>
+  </div>
+</body>
+</html>
+"""
 
 MD_VIEWER_TEMPLATE = """<!DOCTYPE html>
 <html lang="ko">
@@ -49,10 +117,10 @@ MD_VIEWER_TEMPLATE = """<!DOCTYPE html>
       }}
     }}
     .preview-header {{
-      position: sticky;
-      top: 0;
-      z-index: 100;
+      flex-shrink: 0;
       display: flex;
+      flex-wrap: wrap;
+      gap: 8px;
       justify-content: space-between;
       align-items: center;
       padding: 10px 24px;
@@ -72,9 +140,12 @@ MD_VIEWER_TEMPLATE = """<!DOCTYPE html>
       display: flex;
       align-items: center;
       gap: 8px;
+      min-width: 0;
+      overflow-wrap: anywhere;
     }}
     .preview-actions {{
       display: flex;
+      flex-wrap: wrap;
       gap: 8px;
     }}
     .preview-btn {{
@@ -104,9 +175,10 @@ MD_VIEWER_TEMPLATE = """<!DOCTYPE html>
         background-color: #30363d;
       }}
     }}
+    {navigation_css}
     .markdown-body {{
       box-sizing: border-box;
-      min-width: 200px;
+      min-width: 0;
       max-width: 980px;
       margin: 0 auto;
       padding: 32px 24px;
@@ -118,7 +190,7 @@ MD_VIEWER_TEMPLATE = """<!DOCTYPE html>
     }}
   </style>
 </head>
-<body>
+<body class="preview-shell">
   <div class="preview-header">
     <div class="preview-filename">
       <span>📄</span>
@@ -130,10 +202,15 @@ MD_VIEWER_TEMPLATE = """<!DOCTYPE html>
       <a class="preview-btn" href="?raw=1">원본(Raw) 링크</a>
     </div>
   </div>
-  <main class="markdown-body" id="content">
-    <pre id="raw-content" style="display:none; white-space: pre-wrap; font-family: monospace;">{escaped_content}</pre>
-    <div id="rendered-content"></div>
-  </main>
+  <div class="preview-layout">
+    {navigation}
+    <main class="preview-pane" tabindex="0">
+      <div class="markdown-body" id="content">
+        <pre id="raw-content" style="display:none; white-space: pre-wrap; font-family: monospace;">{escaped_content}</pre>
+        <div id="rendered-content"></div>
+      </div>
+    </main>
+  </div>
   <script>
     const rawMarkdown = {md_json};
     let isRaw = false;
@@ -240,7 +317,7 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
 
     def guess_type(self, path):
         # .md 파일은 raw 요청 시 브라우저에서 다운로드되지 않고 텍스트로 바로 보이도록 text/plain 지정
-        if path.endswith((".md", ".markdown")):
+        if Path(path).suffix.lower() in MARKDOWN_EXTENSIONS:
             return "text/plain; charset=utf-8"
 
         ctype = super().guess_type(path)
@@ -249,62 +326,25 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
             ctype += "; charset=utf-8"
         return ctype
 
+    def navigation_panel(self, directory, current=""):
+        relative = directory.relative_to(Path(self.directory).resolve())
+        url = "/" if relative == Path(".") else "/" + urllib.parse.quote_from_bytes(
+            os.fsencode(relative.as_posix())
+        ) + "/"
+        query = {"nav": "1"}
+        if current:
+            query["current"] = current
+        src = html.escape(f"{url}?{urllib.parse.urlencode(query, errors='surrogateescape')}")
+        return (
+            '<nav class="file-nav" aria-label="파일 목록"><h2>파일 목록</h2>'
+            f'<iframe title="파일 목록" src="{src}"></iframe></nav>'
+        )
+
     def list_directory(self, path):
-        """디렉터리 목록을 표시하고 하위 경로에서는 상위 링크를 제공한다."""
-        try:
-            entries = os.listdir(path)
-        except OSError:
-            self.send_error(
-                http.HTTPStatus.NOT_FOUND, "No permission to list directory"
-            )
-            return None
-
-        entries.sort(key=str.lower)
-        try:
-            display_path = urllib.parse.unquote(self.path, errors="surrogatepass")
-        except UnicodeDecodeError:
-            display_path = urllib.parse.unquote(self.path)
-        display_path = html.escape(display_path, quote=False)
-        title = f"Directory listing for {display_path}"
-
-        rows = [
-            "<!DOCTYPE HTML>",
-            '<html lang="en">',
-            "<head>",
-            '<meta charset="utf-8">',
-            f"<title>{title}</title>\n</head>",
-            f"<body>\n<h1>{title}</h1>",
-            "<hr>\n<ul>",
-        ]
-
-        serve_root = Path(self.directory).resolve()
-        if Path(path).resolve() != serve_root:
-            rows.append('<li><a href="../">..</a></li>')
-
-        for name in entries:
-            full_path = os.path.join(path, name)
-            display_name = link_name = name
-            if os.path.isdir(full_path):
-                display_name = name + "/"
-                link_name = name + "/"
-            if os.path.islink(full_path):
-                display_name = name + "@"
-            rows.append(
-                '<li><a href="%s">%s</a></li>'
-                % (
-                    urllib.parse.quote(link_name, errors="surrogatepass"),
-                    html.escape(display_name, quote=False),
-                )
-            )
-
-        rows.append("</ul>\n<hr>\n</body>\n</html>\n")
-        encoded = "\n".join(rows).encode("utf-8", "surrogateescape")
-
-        self.send_response(http.HTTPStatus.OK)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(encoded)))
-        self.end_headers()
-        return io.BytesIO(encoded)
+        return self.send_html(DIRECTORY_VIEWER_TEMPLATE.format(
+            navigation_css=NAVIGATION_CSS,
+            navigation=self.navigation_panel(Path(path).resolve()),
+        ))
 
     def send_head(self):
         # 쿼리 파라미터 확인 (?raw=1 여부)
@@ -313,17 +353,72 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
         is_raw = "raw" in query_params and query_params["raw"][0] in ("1", "true", "yes")
 
         try:
-            path = Path(self.translate_path(parsed_url.path)).resolve()
+            requested_path = Path(self.translate_path(parsed_url.path))
+            path = requested_path.resolve()
             serve_root = Path(self.directory).resolve()
             path.relative_to(serve_root)
         except (OSError, RuntimeError, ValueError):
             self.send_error(http.HTTPStatus.FORBIDDEN, "Path is outside the serving root")
             return None
 
-        if not is_raw and path.is_file() and str(path).endswith((".md", ".markdown")):
+        if "nav" in query_params and path.is_dir():
+            return self.render_navigation(path, query_params.get("current", [""])[0])
+
+        if not is_raw and requested_path.suffix.lower() in MARKDOWN_EXTENSIONS and path.is_file():
             return self.render_markdown(path)
 
         return super().send_head()
+
+    def render_navigation(self, directory, current):
+        root = Path(self.directory).resolve()
+        try:
+            entries = sorted(directory.iterdir(), key=lambda entry: (not entry.is_dir(), entry.name.lower()))
+        except OSError:
+            self.send_error(http.HTTPStatus.NOT_FOUND, "No permission to list directory")
+            return None
+
+        relative = directory.relative_to(root)
+        base = "/" if relative == Path(".") else "/" + urllib.parse.quote(relative.as_posix(), safe="/") + "/"
+        rows = ['<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">',
+                """<style>
+                html { overscroll-behavior: contain; }
+                body { margin: 0; font: 14px system-ui, sans-serif; color-scheme: light dark; }
+                a, .unsupported {
+                  display: block;
+                  padding: 6px 8px;
+                  border-radius: 6px;
+                  overflow-wrap: anywhere;
+                }
+                a { color: inherit; text-decoration: none; }
+                a:hover, a[aria-current] { background: rgba(127, 127, 127, .18); }
+                a[aria-current] { font-weight: 600; }
+                .unsupported { color: GrayText; }
+                </style></head><body>"""]
+        if directory != root:
+            relative_parent = directory.parent.relative_to(root)
+            parent = "/" if relative_parent == Path(".") else "/" + urllib.parse.quote(relative_parent.as_posix(), safe="/") + "/"
+            parent += "?nav=1"
+            rows.append(f'<a href="{html.escape(parent, quote=True)}">📁 상위 폴더</a>')
+        for entry in entries:
+            try:
+                entry.resolve().relative_to(root)
+                is_dir = entry.is_dir()
+                if not is_dir and not entry.is_file():
+                    continue
+            except (OSError, RuntimeError, ValueError):
+                continue
+            if not is_dir and entry.suffix.lower() not in PREVIEW_EXTENSIONS:
+                name = html.escape(entry.name)
+                rows.append(f'<span class="unsupported" title="미리보기 미지원">📄 {name}</span>')
+                continue
+            url = base + urllib.parse.quote(entry.name, safe="")
+            url += "/?nav=1" if is_dir else ""
+            target = "" if is_dir else ' target="_top"'
+            selected = ' aria-current="page"' if not is_dir and entry.name == current else ""
+            icon = "📁" if is_dir else "📄"
+            rows.append(f'<a href="{html.escape(url, quote=True)}"{target}{selected}>{icon} {html.escape(entry.name)}</a>')
+        rows.append("</body></html>")
+        return self.send_html("\n".join(rows))
 
     def render_markdown(self, file_path):
         try:
@@ -336,13 +431,17 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
         filename = Path(file_path).name
         # 스크립트 태그 탈출 방지
         safe_json = json.dumps(content).replace("</", "<\\/")
-        rendered_html = MD_VIEWER_TEMPLATE.format(
+        return self.send_html(MD_VIEWER_TEMPLATE.format(
             title=html.escape(filename),
             filename=html.escape(filename),
             escaped_content=html.escape(content),
             md_json=safe_json,
-        )
-        encoded = rendered_html.encode("utf-8")
+            navigation_css=NAVIGATION_CSS,
+            navigation=self.navigation_panel(file_path.parent, filename),
+        ))
+
+    def send_html(self, page):
+        encoded = page.encode("utf-8", "surrogateescape")
 
         self.send_response(http.HTTPStatus.OK)
         self.send_header("Content-Type", "text/html; charset=utf-8")
