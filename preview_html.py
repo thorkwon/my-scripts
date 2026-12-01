@@ -11,13 +11,33 @@ import io
 import ipaddress
 import json
 import os
+import re
 import urllib.parse
 from pathlib import Path
 
 DEFAULT_PORT = 33333
 DEFAULT_BIND = "127.0.0.1"
 MARKDOWN_EXTENSIONS = {".md", ".markdown"}
-PREVIEW_EXTENSIONS = MARKDOWN_EXTENSIONS | {".html", ".htm"}
+HTML_EXTENSIONS = {".html", ".htm"}
+TEXT_EXTENSIONS = {
+    ".txt", ".log", ".csv", ".tsv", ".json", ".jsonl", ".yaml", ".yml",
+    ".toml", ".ini", ".conf", ".cfg", ".env", ".xml", ".sql", ".py",
+    ".sh", ".bash", ".zsh", ".js", ".mjs", ".ts", ".jsx", ".tsx", ".css",
+}
+IMAGE_TYPES = {
+    ".png": "image/png",
+    ".jpg": "image/jpeg",
+    ".jpeg": "image/jpeg",
+    ".gif": "image/gif",
+    ".webp": "image/webp",
+    ".avif": "image/avif",
+    ".bmp": "image/bmp",
+    ".ico": "image/vnd.microsoft.icon",
+}
+PREVIEW_EXTENSIONS = MARKDOWN_EXTENSIONS | HTML_EXTENSIONS | TEXT_EXTENSIONS | IMAGE_TYPES.keys()
+TEXT_CONTENT_TYPE = "text/plain; charset=utf-8"
+EXTENSIONLESS_LIMIT = 1024 * 1024
+NON_TEXT_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 NAVIGATION_CSS = """
 .preview-shell {
@@ -45,6 +65,8 @@ NAVIGATION_CSS = """
   border: 0;
 }
 .preview-pane { flex: 1; min-width: 0; min-height: 0; overflow: auto; overscroll-behavior: contain; }
+.inline-preview { border: 0; }
+.preview-shell [hidden] { display: none; }
 @media (max-width: 600px) {
   .preview-layout { flex-direction: column; }
   .file-nav {
@@ -54,6 +76,39 @@ NAVIGATION_CSS = """
     border-bottom: 1px solid GrayText;
   }
 }
+"""
+
+INLINE_PREVIEW = """
+<iframe id="inline-preview" class="preview-pane inline-preview"
+        title="파일 미리보기" sandbox="allow-same-origin" hidden></iframe>
+<script>
+  function openInlinePreview(url, label) {
+    const frame = document.getElementById('inline-preview');
+    document.querySelector('.preview-layout > main').hidden = true;
+    const header = document.querySelector('.preview-header');
+    if (header) header.hidden = true;
+    frame.title = label;
+    frame.hidden = false;
+    frame.contentWindow.location.replace(url);
+  }
+</script>
+"""
+
+NAVIGATION_SCRIPT = """
+<script>
+  document.addEventListener('click', (event) => {
+    if (event.defaultPrevented || event.button !== 0 ||
+        event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+    const link = event.target.closest('a[data-inline-preview]');
+    if (!link || window.parent === window) return;
+    if (typeof window.parent.openInlinePreview !== 'function') return;
+
+    event.preventDefault();
+    window.parent.openInlinePreview(link.href, link.textContent.trim());
+    document.querySelector('[aria-current="page"]')?.removeAttribute('aria-current');
+    link.setAttribute('aria-current', 'page');
+  });
+</script>
 """
 
 DIRECTORY_VIEWER_TEMPLATE = """<!DOCTYPE html>
@@ -80,6 +135,7 @@ DIRECTORY_VIEWER_TEMPLATE = """<!DOCTYPE html>
   <div class="preview-layout">
     {navigation}
     <main class="empty-view">파일 목록에서 파일을 선택하세요.</main>
+    {inline_preview}
   </div>
 </body>
 </html>
@@ -210,6 +266,7 @@ MD_VIEWER_TEMPLATE = """<!DOCTYPE html>
         <div id="rendered-content"></div>
       </div>
     </main>
+    {inline_preview}
   </div>
   <script>
     const rawMarkdown = {md_json};
@@ -317,8 +374,16 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
 
     def guess_type(self, path):
         # .md 파일은 raw 요청 시 브라우저에서 다운로드되지 않고 텍스트로 바로 보이도록 text/plain 지정
-        if Path(path).suffix.lower() in MARKDOWN_EXTENSIONS:
-            return "text/plain; charset=utf-8"
+        suffix = Path(path).suffix.lower()
+        if suffix in MARKDOWN_EXTENSIONS:
+            return TEXT_CONTENT_TYPE
+
+        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
+        if query.get("preview") == ["1"]:
+            if suffix in TEXT_EXTENSIONS:
+                return TEXT_CONTENT_TYPE
+            if suffix in IMAGE_TYPES:
+                return IMAGE_TYPES[suffix]
 
         ctype = super().guess_type(path)
         # text 타입인데 charset이 지정되지 않은 경우 utf-8 추가
@@ -344,6 +409,7 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
         return self.send_html(DIRECTORY_VIEWER_TEMPLATE.format(
             navigation_css=NAVIGATION_CSS,
             navigation=self.navigation_panel(Path(path).resolve()),
+            inline_preview=INLINE_PREVIEW,
         ))
 
     def send_head(self):
@@ -364,7 +430,18 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
         if "nav" in query_params and path.is_dir():
             return self.render_navigation(path, query_params.get("current", [""])[0])
 
-        if not is_raw and requested_path.suffix.lower() in MARKDOWN_EXTENSIONS and path.is_file():
+        suffix = requested_path.suffix.lower()
+        if query_params.get("preview") == ["1"]:
+            if not path.is_file():
+                self.send_error(http.HTTPStatus.NOT_FOUND, "File not found")
+                return None
+            if not suffix:
+                return self.preview_extensionless(path)
+            if suffix not in PREVIEW_EXTENSIONS:
+                self.send_error(http.HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "No preview for this file type")
+                return None
+
+        if not is_raw and suffix in MARKDOWN_EXTENSIONS and path.is_file():
             return self.render_markdown(path)
 
         return super().send_head()
@@ -407,18 +484,53 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
                     continue
             except (OSError, RuntimeError, ValueError):
                 continue
-            if not is_dir and entry.suffix.lower() not in PREVIEW_EXTENSIONS:
+            suffix = entry.suffix.lower()
+            if not is_dir and suffix and suffix not in PREVIEW_EXTENSIONS:
                 name = html.escape(entry.name)
                 rows.append(f'<span class="unsupported" title="미리보기 미지원">📄 {name}</span>')
                 continue
             url = base + urllib.parse.quote(entry.name, safe="")
-            url += "/?nav=1" if is_dir else ""
+            inline_preview = not is_dir and suffix not in MARKDOWN_EXTENSIONS | HTML_EXTENSIONS
+            if is_dir:
+                url += "/?nav=1"
+            elif inline_preview:
+                url += "?preview=1"
             target = "" if is_dir else ' target="_top"'
+            inline_attr = " data-inline-preview" if inline_preview else ""
             selected = ' aria-current="page"' if not is_dir and entry.name == current else ""
             icon = "📁" if is_dir else "📄"
-            rows.append(f'<a href="{html.escape(url, quote=True)}"{target}{selected}>{icon} {html.escape(entry.name)}</a>')
+            rows.append(
+                f'<a href="{html.escape(url, quote=True)}"{target}{inline_attr}{selected}>'
+                f'{icon} {html.escape(entry.name)}</a>'
+            )
+        rows.append(NAVIGATION_SCRIPT)
         rows.append("</body></html>")
         return self.send_html("\n".join(rows))
+
+    def preview_extensionless(self, path):
+        try:
+            with path.open("rb") as file:
+                # Skip large files before reading, and cap reads if a file grows.
+                data = b""
+                too_large = os.fstat(file.fileno()).st_size > EXTENSIONLESS_LIMIT
+                if not too_large:
+                    data = file.read(EXTENSIONLESS_LIMIT + 1)
+        except OSError:
+            self.send_error(http.HTTPStatus.NOT_FOUND, "File not found")
+            return None
+
+        if too_large or len(data) > EXTENSIONLESS_LIMIT:
+            self.send_error(http.HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Text preview limit is 1 MiB")
+            return None
+
+        try:
+            content = data.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            content = None
+        if content is None or NON_TEXT_CHARS.search(content):
+            self.send_error(http.HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "File is not UTF-8 text")
+            return None
+        return self.send_buffer(data, TEXT_CONTENT_TYPE)
 
     def render_markdown(self, file_path):
         try:
@@ -438,17 +550,19 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
             md_json=safe_json,
             navigation_css=NAVIGATION_CSS,
             navigation=self.navigation_panel(file_path.parent, filename),
+            inline_preview=INLINE_PREVIEW,
         ))
 
     def send_html(self, page):
-        encoded = page.encode("utf-8", "surrogateescape")
+        return self.send_buffer(page.encode("utf-8", "surrogateescape"), "text/html; charset=utf-8")
 
+    def send_buffer(self, data, content_type):
         self.send_response(http.HTTPStatus.OK)
-        self.send_header("Content-Type", "text/html; charset=utf-8")
-        self.send_header("Content-Length", str(len(encoded)))
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
         self.end_headers()
 
-        return io.BytesIO(encoded)
+        return io.BytesIO(data)
 
 
 def run():
