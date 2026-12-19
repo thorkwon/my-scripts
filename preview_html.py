@@ -36,7 +36,7 @@ IMAGE_TYPES = {
 }
 PREVIEW_EXTENSIONS = MARKDOWN_EXTENSIONS | HTML_EXTENSIONS | TEXT_EXTENSIONS | IMAGE_TYPES.keys()
 TEXT_CONTENT_TYPE = "text/plain; charset=utf-8"
-EXTENSIONLESS_LIMIT = 1024 * 1024
+TEXT_PREVIEW_LIMIT = 1024 * 1024
 NON_TEXT_CHARS = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 NAVIGATION_CSS = """
@@ -78,39 +78,6 @@ NAVIGATION_CSS = """
 }
 """
 
-INLINE_PREVIEW = """
-<iframe id="inline-preview" class="preview-pane inline-preview"
-        title="파일 미리보기" sandbox="allow-same-origin" hidden></iframe>
-<script>
-  function openInlinePreview(url, label) {
-    const frame = document.getElementById('inline-preview');
-    document.querySelector('.preview-layout > main').hidden = true;
-    const header = document.querySelector('.preview-header');
-    if (header) header.hidden = true;
-    frame.title = label;
-    frame.hidden = false;
-    frame.contentWindow.location.replace(url);
-  }
-</script>
-"""
-
-NAVIGATION_SCRIPT = """
-<script>
-  document.addEventListener('click', (event) => {
-    if (event.defaultPrevented || event.button !== 0 ||
-        event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
-    const link = event.target.closest('a[data-inline-preview]');
-    if (!link || window.parent === window) return;
-    if (typeof window.parent.openInlinePreview !== 'function') return;
-
-    event.preventDefault();
-    window.parent.openInlinePreview(link.href, link.textContent.trim());
-    document.querySelector('[aria-current="page"]')?.removeAttribute('aria-current');
-    link.setAttribute('aria-current', 'page');
-  });
-</script>
-"""
-
 DIRECTORY_VIEWER_TEMPLATE = """<!DOCTYPE html>
 <html lang="ko">
 <head>
@@ -134,8 +101,7 @@ DIRECTORY_VIEWER_TEMPLATE = """<!DOCTYPE html>
 <body class="preview-shell">
   <div class="preview-layout">
     {navigation}
-    <main class="empty-view">파일 목록에서 파일을 선택하세요.</main>
-    {inline_preview}
+    {pane}
   </div>
 </body>
 </html>
@@ -253,7 +219,7 @@ MD_VIEWER_TEMPLATE = """<!DOCTYPE html>
       <span>{filename}</span>
     </div>
     <div class="preview-actions">
-      <button class="preview-btn" id="toggleViewBtn" onclick="toggleView()">Raw 보기</button>
+      <button class="preview-btn" id="toggleViewBtn" onclick="toggleView()" disabled>Raw 보기</button>
       <button class="preview-btn" onclick="copyRaw()">복사</button>
       <a class="preview-btn" href="?raw=1">원본(Raw) 링크</a>
     </div>
@@ -262,20 +228,21 @@ MD_VIEWER_TEMPLATE = """<!DOCTYPE html>
     {navigation}
     <main class="preview-pane" tabindex="0">
       <div class="markdown-body" id="content">
-        <pre id="raw-content" style="display:none; white-space: pre-wrap; font-family: monospace;">{escaped_content}</pre>
+        <pre id="raw-content" style="white-space: pre-wrap; font-family: monospace;">{escaped_content}</pre>
         <div id="rendered-content"></div>
       </div>
     </main>
-    {inline_preview}
   </div>
   <script>
     const rawMarkdown = {md_json};
     let isRaw = false;
 
     function render() {{
-      if (window.marked && window.DOMPurify) {{
+      if (!window.marked || !window.DOMPurify) return;
+
+      try {{
         const mh = window.markedHighlight && window.markedHighlight.markedHighlight;
-        if (mh) {{
+        if (mh && window.hljs) {{
           marked.use(mh({{
             langPrefix: 'hljs language-',
             highlight(code, lang) {{
@@ -294,35 +261,41 @@ MD_VIEWER_TEMPLATE = """<!DOCTYPE html>
           renderedMarkdown,
           {{ SANITIZE_NAMED_PROPS: true }}
         );
+      }} catch (e) {{
+        console.error('Markdown render error:', e);
+        return;
+      }}
 
-        if (window.mermaid) {{
-          try {{
-            mermaid.initialize({{
-              startOnLoad: false,
-              theme: window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'default'
-            }});
-            document.querySelectorAll('pre code.language-mermaid').forEach((el) => {{
-              const pre = el.parentElement;
-              const div = document.createElement('div');
-              div.className = 'mermaid';
-              div.textContent = el.textContent;
-              pre.replaceWith(div);
-            }});
-            mermaid.run();
-          }} catch (e) {{
-            console.error('Mermaid render error:', e);
-          }}
+      document.getElementById('raw-content').style.display = 'none';
+      document.getElementById('toggleViewBtn').disabled = false;
+
+      if (window.mermaid) {{
+        try {{
+          mermaid.initialize({{
+            startOnLoad: false,
+            theme: window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'default'
+          }});
+          document.querySelectorAll('pre code.language-mermaid').forEach((el) => {{
+            const pre = el.parentElement;
+            const div = document.createElement('div');
+            div.className = 'mermaid';
+            div.textContent = el.textContent;
+            pre.replaceWith(div);
+          }});
+          mermaid.run();
+        }} catch (e) {{
+          console.error('Mermaid render error:', e);
         }}
-      }} else {{
-        document.getElementById('raw-content').style.display = 'block';
       }}
     }}
 
     function toggleView() {{
+      const btn = document.getElementById('toggleViewBtn');
+      if (btn.disabled) return;
+
       isRaw = !isRaw;
       const rawEl = document.getElementById('raw-content');
       const renderedEl = document.getElementById('rendered-content');
-      const btn = document.getElementById('toggleViewBtn');
       if (isRaw) {{
         rawEl.style.display = 'block';
         renderedEl.style.display = 'none';
@@ -334,18 +307,35 @@ MD_VIEWER_TEMPLATE = """<!DOCTYPE html>
       }}
     }}
 
-    function copyRaw() {{
-      navigator.clipboard.writeText(rawMarkdown).then(() => {{
-        alert('마크다운 본문이 클립보드에 복사되었습니다.');
-      }}).catch(() => {{
-        const textarea = document.createElement('textarea');
-        textarea.value = rawMarkdown;
-        document.body.appendChild(textarea);
-        textarea.select();
-        document.execCommand('copy');
-        document.body.removeChild(textarea);
-        alert('마크다운 본문이 클립보드에 복사되었습니다.');
-      }});
+    async function copyRaw() {{
+      let copied = false;
+      try {{
+        if (typeof navigator.clipboard?.writeText === 'function') {{
+          await navigator.clipboard.writeText(rawMarkdown);
+          copied = true;
+        }}
+      }} catch {{
+        // Try the fallback when the Clipboard API fails.
+      }}
+
+      if (!copied) {{
+        let textarea;
+        try {{
+          textarea = document.createElement('textarea');
+          textarea.value = rawMarkdown;
+          document.body.appendChild(textarea);
+          textarea.select();
+          copied = document.execCommand('copy');
+        }} catch {{
+          copied = false;
+        }} finally {{
+          textarea?.remove();
+        }}
+      }}
+
+      alert(copied
+        ? '마크다운 본문이 클립보드에 복사되었습니다.'
+        : '마크다운 본문을 클립보드에 복사하지 못했습니다.');
     }}
 
     render();
@@ -355,10 +345,35 @@ MD_VIEWER_TEMPLATE = """<!DOCTYPE html>
 """
 
 
+def directory_url(directory, root):
+    relative = directory.relative_to(root)
+    if relative == Path("."):
+        return "/"
+    return "/" + urllib.parse.quote_from_bytes(os.fsencode(relative.as_posix())) + "/"
+
+
+def escaped_filename(name):
+    return html.escape(os.fsencode(name).decode("utf-8", errors="replace"))
+
+
+def restricted_path(path, root):
+    return any(part.startswith(".") or part.lower().endswith(".env")
+               for part in path.relative_to(root).parts)
+
+
+def resolve_served_path(path, root, allow_hidden=False):
+    resolved = path.resolve(strict=True)
+    resolved.relative_to(root)
+    if not allow_hidden and (restricted_path(path, root) or restricted_path(resolved, root)):
+        raise PermissionError("Hidden path")
+    return resolved
+
+
 class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    def __init__(self, *args, allowed_ips=None, **kwargs):
+    def __init__(self, *args, allow_hidden=False, allowed_ips=None, **kwargs):
+        self.allow_hidden = allow_hidden
         self.allowed_ips = allowed_ips
         super().__init__(*args, **kwargs)
 
@@ -378,12 +393,8 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
         if suffix in MARKDOWN_EXTENSIONS:
             return TEXT_CONTENT_TYPE
 
-        query = urllib.parse.parse_qs(urllib.parse.urlsplit(self.path).query)
-        if query.get("preview") == ["1"]:
-            if suffix in TEXT_EXTENSIONS:
-                return TEXT_CONTENT_TYPE
-            if suffix in IMAGE_TYPES:
-                return IMAGE_TYPES[suffix]
+        if suffix in IMAGE_TYPES and urllib.parse.urlsplit(self.path).query == "__preview_html=content":
+            return IMAGE_TYPES[suffix]
 
         ctype = super().guess_type(path)
         # text 타입인데 charset이 지정되지 않은 경우 utf-8 추가
@@ -392,11 +403,8 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
         return ctype
 
     def navigation_panel(self, directory, current=""):
-        relative = directory.relative_to(Path(self.directory).resolve())
-        url = "/" if relative == Path(".") else "/" + urllib.parse.quote_from_bytes(
-            os.fsencode(relative.as_posix())
-        ) + "/"
-        query = {"nav": "1"}
+        url = directory_url(directory, Path(self.directory).resolve())
+        query = {"listing": "1"}
         if current:
             query["current"] = current
         src = html.escape(f"{url}?{urllib.parse.urlencode(query, errors='surrogateescape')}")
@@ -405,46 +413,124 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
             f'<iframe title="파일 목록" src="{src}"></iframe></nav>'
         )
 
-    def list_directory(self, path):
+    def list_directory(self, path, current=""):
+        pane = '<main class="empty-view">파일 목록에서 파일을 선택하세요.</main>'
+        if current:
+            pane = (
+                '<iframe class="preview-pane inline-preview" sandbox="allow-same-origin" '
+                f'title="{escaped_filename(current)}" src="?__preview_html=content"></iframe>'
+            )
         return self.send_html(DIRECTORY_VIEWER_TEMPLATE.format(
             navigation_css=NAVIGATION_CSS,
-            navigation=self.navigation_panel(Path(path).resolve()),
-            inline_preview=INLINE_PREVIEW,
+            navigation=self.navigation_panel(path, current),
+            pane=pane,
         ))
 
     def send_head(self):
         # 쿼리 파라미터 확인 (?raw=1 여부)
         parsed_url = urllib.parse.urlsplit(self.path)
-        query_params = urllib.parse.parse_qs(parsed_url.query)
+        query_params = urllib.parse.parse_qs(parsed_url.query, errors="surrogateescape")
         is_raw = "raw" in query_params and query_params["raw"][0] in ("1", "true", "yes")
 
         try:
-            requested_path = Path(self.translate_path(parsed_url.path))
-            path = requested_path.resolve()
-            serve_root = Path(self.directory).resolve()
-            path.relative_to(serve_root)
+            # translate_path는 surrogatepass로 디코딩하므로 파일명 바이트를 보존해 전달한다.
+            decoded = os.fsdecode(urllib.parse.unquote_to_bytes(parsed_url.path))
+            translated = self.translate_path(urllib.parse.quote(decoded, errors="surrogatepass"))
+            requested_path = Path(translated)
+            serve_root = Path(self.directory).resolve(strict=True)
+            path = resolve_served_path(requested_path, serve_root, self.allow_hidden)
+        except (FileNotFoundError, NotADirectoryError):
+            self.send_error(http.HTTPStatus.NOT_FOUND, "File not found")
+            return None
         except (OSError, RuntimeError, ValueError):
             self.send_error(http.HTTPStatus.FORBIDDEN, "Path is outside the serving root")
             return None
 
-        if "nav" in query_params and path.is_dir():
+        if query_params.get("listing") == ["1"] and path.is_dir():
             return self.render_navigation(path, query_params.get("current", [""])[0])
 
         suffix = requested_path.suffix.lower()
-        if query_params.get("preview") == ["1"]:
+        if parsed_url.query == "__preview_html=view" and path.is_file():
+            if not suffix or suffix in TEXT_EXTENSIONS or suffix in IMAGE_TYPES:
+                return self.list_directory(requested_path.parent, requested_path.name)
+
+        if parsed_url.query == "__preview_html=content":
             if not path.is_file():
                 self.send_error(http.HTTPStatus.NOT_FOUND, "File not found")
                 return None
-            if not suffix:
-                return self.preview_extensionless(path)
+            if not suffix or suffix in TEXT_EXTENSIONS:
+                return self.preview_text(path, extensionless=not suffix)
             if suffix not in PREVIEW_EXTENSIONS:
                 self.send_error(http.HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "No preview for this file type")
                 return None
 
         if not is_raw and suffix in MARKDOWN_EXTENSIONS and path.is_file():
-            return self.render_markdown(path)
+            return self.preview_text(path, markdown=True)
 
-        return super().send_head()
+        if path.is_dir():
+            if not parsed_url.path.endswith(("/", "%2f", "%2F")):
+                location = parsed_url._replace(path=parsed_url.path + "/").geturl()
+                self.send_response(http.HTTPStatus.MOVED_PERMANENTLY)
+                self.send_header("Location", location)
+                self.send_header("Content-Length", "0")
+                self.end_headers()
+                return None
+
+            if query_params.get("nav") == ["1"]:
+                return self.list_directory(path)
+
+            for name in ("index.html", "index.htm"):
+                try:
+                    index = resolve_served_path(path / name, serve_root, self.allow_hidden)
+                except FileNotFoundError:
+                    continue
+                except (OSError, RuntimeError, ValueError):
+                    self.send_error(http.HTTPStatus.FORBIDDEN, "Path is outside the serving root")
+                    return None
+                if index.is_file():
+                    return self.send_static_file(index, name)
+            return self.list_directory(path)
+
+        if translated.endswith("/") or not path.is_file():
+            self.send_error(http.HTTPStatus.NOT_FOUND, "File not found")
+            return None
+        return self.send_static_file(path, requested_path)
+
+    def send_file_headers(self, content_type, size, stat):
+        # HTTP 날짜의 초 단위 정밀도로는 같은 초의 수정을 구분할 수 없다.
+        tag = f'"{stat.st_dev:x}-{stat.st_ino:x}-{stat.st_size:x}-{stat.st_mtime_ns:x}-{stat.st_ctime_ns:x}"'
+        etag = "W/" + tag
+        condition = ",".join(self.headers.get_all("If-None-Match", []))
+        unchanged = condition.strip() == "*" or any(
+            candidate.strip() in (tag, etag) for candidate in condition.split(",")
+        )
+        self.send_response(http.HTTPStatus.NOT_MODIFIED if unchanged else http.HTTPStatus.OK)
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("ETag", etag)
+        self.send_header("Last-Modified", self.date_time_string(stat.st_mtime))
+        if not unchanged:
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(size))
+        self.end_headers()
+        return not unchanged
+
+    def send_static_file(self, path, display_path):
+        # 표준 핸들러가 경로를 다시 선택하지 않도록 검사한 경로를 직접 연다.
+        try:
+            file = path.open("rb")
+        except OSError:
+            self.send_error(http.HTTPStatus.NOT_FOUND, "File not found")
+            return None
+
+        try:
+            stat = os.fstat(file.fileno())
+            if not self.send_file_headers(self.guess_type(display_path), stat.st_size, stat):
+                file.close()
+                return None
+            return file
+        except BaseException:
+            file.close()
+            raise
 
     def render_navigation(self, directory, current):
         root = Path(self.directory).resolve()
@@ -454,8 +540,7 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
             self.send_error(http.HTTPStatus.NOT_FOUND, "No permission to list directory")
             return None
 
-        relative = directory.relative_to(root)
-        base = "/" if relative == Path(".") else "/" + urllib.parse.quote(relative.as_posix(), safe="/") + "/"
+        base = directory_url(directory, root)
         rows = ['<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">',
                 """<style>
                 html { overscroll-behavior: contain; }
@@ -472,13 +557,12 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
                 .unsupported { color: GrayText; }
                 </style></head><body>"""]
         if directory != root:
-            relative_parent = directory.parent.relative_to(root)
-            parent = "/" if relative_parent == Path(".") else "/" + urllib.parse.quote(relative_parent.as_posix(), safe="/") + "/"
-            parent += "?nav=1"
+            parent = directory_url(directory.parent, root)
+            parent += "?listing=1"
             rows.append(f'<a href="{html.escape(parent, quote=True)}">📁 상위 폴더</a>')
         for entry in entries:
             try:
-                entry.resolve().relative_to(root)
+                resolve_served_path(entry, root, self.allow_hidden)
                 is_dir = entry.is_dir()
                 if not is_dir and not entry.is_file():
                     continue
@@ -486,71 +570,73 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
                 continue
             suffix = entry.suffix.lower()
             if not is_dir and suffix and suffix not in PREVIEW_EXTENSIONS:
-                name = html.escape(entry.name)
+                name = escaped_filename(entry.name)
                 rows.append(f'<span class="unsupported" title="미리보기 미지원">📄 {name}</span>')
                 continue
-            url = base + urllib.parse.quote(entry.name, safe="")
+            url = base + urllib.parse.quote_from_bytes(os.fsencode(entry.name), safe="")
             inline_preview = not is_dir and suffix not in MARKDOWN_EXTENSIONS | HTML_EXTENSIONS
             if is_dir:
-                url += "/?nav=1"
+                url += "/?listing=1"
             elif inline_preview:
-                url += "?preview=1"
+                url += "?__preview_html=view"
             target = "" if is_dir else ' target="_top"'
-            inline_attr = " data-inline-preview" if inline_preview else ""
             selected = ' aria-current="page"' if not is_dir and entry.name == current else ""
             icon = "📁" if is_dir else "📄"
             rows.append(
-                f'<a href="{html.escape(url, quote=True)}"{target}{inline_attr}{selected}>'
-                f'{icon} {html.escape(entry.name)}</a>'
+                f'<a href="{html.escape(url, quote=True)}"{target}{selected}>'
+                f'{icon} {escaped_filename(entry.name)}</a>'
             )
-        rows.append(NAVIGATION_SCRIPT)
+        if current:
+            rows.append("""<script>
+                document.querySelector('[aria-current]')?.scrollIntoView({block: 'nearest'});
+            </script>""")
         rows.append("</body></html>")
         return self.send_html("\n".join(rows))
 
-    def preview_extensionless(self, path):
+    def preview_text(self, path, *, extensionless=False, markdown=False):
         try:
             with path.open("rb") as file:
                 # Skip large files before reading, and cap reads if a file grows.
                 data = b""
-                too_large = os.fstat(file.fileno()).st_size > EXTENSIONLESS_LIMIT
+                stat = os.fstat(file.fileno())
+                too_large = stat.st_size > TEXT_PREVIEW_LIMIT
                 if not too_large:
-                    data = file.read(EXTENSIONLESS_LIMIT + 1)
+                    data = file.read(TEXT_PREVIEW_LIMIT + 1)
         except OSError:
             self.send_error(http.HTTPStatus.NOT_FOUND, "File not found")
             return None
 
-        if too_large or len(data) > EXTENSIONLESS_LIMIT:
+        if too_large or len(data) > TEXT_PREVIEW_LIMIT:
             self.send_error(http.HTTPStatus.REQUEST_ENTITY_TOO_LARGE, "Text preview limit is 1 MiB")
             return None
 
-        try:
-            content = data.decode("utf-8-sig")
-        except UnicodeDecodeError:
-            content = None
-        if content is None or NON_TEXT_CHARS.search(content):
-            self.send_error(http.HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "File is not UTF-8 text")
-            return None
-        return self.send_buffer(data, TEXT_CONTENT_TYPE)
+        if markdown:
+            content = data.decode("utf-8", errors="replace").replace("\r\n", "\n").replace("\r", "\n")
+            return self.render_markdown(path, content)
+        if extensionless:
+            try:
+                content = data.decode("utf-8-sig")
+            except UnicodeDecodeError:
+                content = None
+            if content is None or NON_TEXT_CHARS.search(content):
+                self.send_error(http.HTTPStatus.UNSUPPORTED_MEDIA_TYPE, "File is not UTF-8 text")
+                return None
 
-    def render_markdown(self, file_path):
-        try:
-            with open(file_path, "r", encoding="utf-8", errors="replace") as f:
-                content = f.read()
-        except OSError:
-            self.send_error(http.HTTPStatus.NOT_FOUND, "File not found")
+        if not self.send_file_headers(TEXT_CONTENT_TYPE, len(data), stat):
             return None
+        return io.BytesIO(data)
 
+    def render_markdown(self, file_path, content):
         filename = Path(file_path).name
         # 스크립트 태그 탈출 방지
         safe_json = json.dumps(content).replace("</", "<\\/")
         return self.send_html(MD_VIEWER_TEMPLATE.format(
-            title=html.escape(filename),
-            filename=html.escape(filename),
+            title=escaped_filename(filename),
+            filename=escaped_filename(filename),
             escaped_content=html.escape(content),
             md_json=safe_json,
             navigation_css=NAVIGATION_CSS,
             navigation=self.navigation_panel(file_path.parent, filename),
-            inline_preview=INLINE_PREVIEW,
         ))
 
     def send_html(self, page):
@@ -589,6 +675,11 @@ def run():
         default=DEFAULT_BIND,
         help=f"바인딩 주소 (기본값: {DEFAULT_BIND})",
     )
+    parser.add_argument(
+        "--allow-hidden",
+        action="store_true",
+        help="숨김 파일·디렉터리와 .env 확장자 파일도 제공",
+    )
     access_group = parser.add_mutually_exclusive_group()
     access_group.add_argument(
         "--public",
@@ -606,13 +697,20 @@ def run():
     )
     args = parser.parse_args()
 
-    serve_dir = Path(args.directory).expanduser().resolve() if args.directory else Path.cwd()
+    requested_dir = Path(args.directory or ".")
+    try:
+        serve_dir = requested_dir.expanduser().resolve(strict=True)
+    except (OSError, RuntimeError):
+        parser.error(f"서빙 경로가 존재하지 않거나 접근할 수 없습니다: {requested_dir}")
+    if not serve_dir.is_dir():
+        parser.error(f"서빙 경로가 디렉터리가 아닙니다: {serve_dir}")
     bind_addr = "0.0.0.0" if args.public or args.allow_ip else args.bind
     allowed_ips = set(args.allow_ip) if args.allow_ip else None
 
     def handler_factory(*h_args, **h_kwargs):
         return UTF8RequestHandler(
-            *h_args, directory=str(serve_dir), allowed_ips=allowed_ips, **h_kwargs
+            *h_args, directory=str(serve_dir), allowed_ips=allowed_ips,
+            allow_hidden=args.allow_hidden, **h_kwargs
         )
 
     http.server.ThreadingHTTPServer.allow_reuse_address = True
