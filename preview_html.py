@@ -356,15 +356,27 @@ def escaped_filename(name):
     return html.escape(os.fsencode(name).decode("utf-8", errors="replace"))
 
 
-def restricted_path(path, root):
-    return any(part.startswith(".") or part.lower().endswith(".env")
-               for part in path.relative_to(root).parts)
+def preview_suffix(path):
+    suffix = path.suffix.lower()
+    if path.name.startswith(".") and suffix not in PREVIEW_EXTENSIONS:
+        return ""
+    return suffix
 
 
-def resolve_served_path(path, root, allow_hidden=False):
+def restricted_path(path, root, allow_dotfiles):
+    return any(
+        not allow_dotfiles if part.startswith(".") else part.lower().endswith(".env")
+        for part in path.relative_to(root).parts
+    )
+
+
+def resolve_served_path(path, root, allow_hidden=False, *, allow_dotfiles=False):
     resolved = path.resolve(strict=True)
     resolved.relative_to(root)
-    if not allow_hidden and (restricted_path(path, root) or restricted_path(resolved, root)):
+    if not allow_hidden and (
+        restricted_path(path, root, allow_dotfiles)
+        or restricted_path(resolved, root, allow_dotfiles)
+    ):
         raise PermissionError("Hidden path")
     return resolved
 
@@ -372,8 +384,9 @@ def resolve_served_path(path, root, allow_hidden=False):
 class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
-    def __init__(self, *args, allow_hidden=False, allowed_ips=None, **kwargs):
+    def __init__(self, *args, allow_hidden=False, allow_dotfiles=False, allowed_ips=None, **kwargs):
         self.allow_hidden = allow_hidden
+        self.allow_dotfiles = allow_dotfiles
         self.allowed_ips = allowed_ips
         super().__init__(*args, **kwargs)
 
@@ -438,7 +451,9 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
             translated = self.translate_path(urllib.parse.quote(decoded, errors="surrogatepass"))
             requested_path = Path(translated)
             serve_root = Path(self.directory).resolve(strict=True)
-            path = resolve_served_path(requested_path, serve_root, self.allow_hidden)
+            path = resolve_served_path(
+                requested_path, serve_root, self.allow_hidden, allow_dotfiles=self.allow_dotfiles
+            )
         except (FileNotFoundError, NotADirectoryError):
             self.send_error(http.HTTPStatus.NOT_FOUND, "File not found")
             return None
@@ -449,7 +464,7 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
         if query_params.get("listing") == ["1"] and path.is_dir():
             return self.render_navigation(path, query_params.get("current", [""])[0])
 
-        suffix = requested_path.suffix.lower()
+        suffix = preview_suffix(requested_path)
         if parsed_url.query == "__preview_html=view" and path.is_file():
             if not suffix or suffix in TEXT_EXTENSIONS or suffix in IMAGE_TYPES:
                 return self.list_directory(requested_path.parent, requested_path.name)
@@ -481,7 +496,9 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
 
             for name in ("index.html", "index.htm"):
                 try:
-                    index = resolve_served_path(path / name, serve_root, self.allow_hidden)
+                    index = resolve_served_path(
+                        path / name, serve_root, self.allow_hidden, allow_dotfiles=self.allow_dotfiles
+                    )
                 except FileNotFoundError:
                     continue
                 except (OSError, RuntimeError, ValueError):
@@ -562,13 +579,13 @@ class UTF8RequestHandler(http.server.SimpleHTTPRequestHandler):
             rows.append(f'<a href="{html.escape(parent, quote=True)}">📁 상위 폴더</a>')
         for entry in entries:
             try:
-                resolve_served_path(entry, root, self.allow_hidden)
+                resolve_served_path(entry, root, self.allow_hidden, allow_dotfiles=self.allow_dotfiles)
                 is_dir = entry.is_dir()
                 if not is_dir and not entry.is_file():
                     continue
             except (OSError, RuntimeError, ValueError):
                 continue
-            suffix = entry.suffix.lower()
+            suffix = preview_suffix(entry)
             if not is_dir and suffix and suffix not in PREVIEW_EXTENSIONS:
                 name = escaped_filename(entry.name)
                 rows.append(f'<span class="unsupported" title="미리보기 미지원">📄 {name}</span>')
@@ -678,7 +695,7 @@ def run():
     parser.add_argument(
         "--allow-hidden",
         action="store_true",
-        help="숨김 파일·디렉터리와 .env 확장자 파일도 제공",
+        help="모든 바인딩에서 숨김 파일·디렉터리와 .env 확장자 파일을 제공 (로컬 바인딩은 점으로 시작하는 이름만 기본 허용)",
     )
     access_group = parser.add_mutually_exclusive_group()
     access_group.add_argument(
@@ -710,12 +727,13 @@ def run():
     def handler_factory(*h_args, **h_kwargs):
         return UTF8RequestHandler(
             *h_args, directory=str(serve_dir), allowed_ips=allowed_ips,
-            allow_hidden=args.allow_hidden, **h_kwargs
+            allow_hidden=args.allow_hidden, allow_dotfiles=allow_dotfiles, **h_kwargs
         )
 
     http.server.ThreadingHTTPServer.allow_reuse_address = True
 
     with http.server.ThreadingHTTPServer((bind_addr, args.port), handler_factory) as httpd:
+        allow_dotfiles = ipaddress.ip_address(httpd.server_address[0]).is_loopback
         print(f" Serving HTTP on {bind_addr} port {args.port} ...")
         print(f" Root directory : {serve_dir}")
         if allowed_ips:
