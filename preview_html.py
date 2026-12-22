@@ -201,7 +201,7 @@ MD_VIEWER_TEMPLATE = """<!DOCTYPE html>
     .markdown-body {{
       box-sizing: border-box;
       min-width: 0;
-      max-width: 980px;
+      max-width: 1500px;
       margin: 0 auto;
       padding: 32px 24px;
     }}
